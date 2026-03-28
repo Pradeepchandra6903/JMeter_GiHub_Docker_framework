@@ -1,0 +1,8 @@
+username,password,endpoint,expected_status
+testuser1,pass123,/api/health,200
+testuser2,pass456,/api/users,200
+testuser3,pass789,/api/products,200
+loaduser1,load123,/api/orders,200
+loaduser2,load456,/api/search?q=test,200
+stressuser1,stress123,/api/checkout,200
+stressuser2,stress456,/api/inventory,200

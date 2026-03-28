@@ -1,0 +1,131 @@
+# =============================================================================
+# Stress Test Workflow
+# Triggered manually via workflow_dispatch.
+# Runs an escalating stress test to find the system breaking point.
+# Uploads full JTL + HTML report as artifacts.
+# =============================================================================
+name: Stress Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Target base URL'
+        required: false
+        type: string
+      threads:
+        description: 'Peak number of concurrent virtual users'
+        required: false
+        type: string
+        default: '200'
+      duration:
+        description: 'Test duration in seconds'
+        required: false
+        type: string
+        default: '600'
+      ramp_up:
+        description: 'Ramp-up period in seconds (gradual escalation)'
+        required: false
+        type: string
+        default: '120'
+
+# Only one stress test at a time
+concurrency:
+  group: stress-test
+  cancel-in-progress: false
+
+jobs:
+  stress-test:
+    name: Stress Test (peak ${{ github.event.inputs.threads || '200' }} users)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # ---------------------------------------------------------------
+      # Checkout
+      # ---------------------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # Run the composite action
+      # ---------------------------------------------------------------
+      - name: Run stress test
+        id: perf-test
+        uses: ./
+        with:
+          test-file: stress/stress-test.jmx
+          base-url: ${{ github.event.inputs.base_url || vars.BASE_URL_STAGING || 'https://staging.example.com' }}
+          threads: ${{ github.event.inputs.threads || '200' }}
+          duration: ${{ github.event.inputs.duration || '600' }}
+          ramp-up: ${{ github.event.inputs.ramp_up || '120' }}
+          results-dir: results
+          # Relaxed thresholds for stress tests — we expect degradation
+          max-error-rate: '5.0'
+          max-avg-response-time: '3000'
+          max-p95-response-time: '5000'
+          min-throughput: '20'
+
+      # ---------------------------------------------------------------
+      # Post detailed stress test summary
+      # ---------------------------------------------------------------
+      - name: Post stress test summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Stress Test Summary"
+            echo ""
+            echo "**Configuration:**"
+            echo "- Target: \`${{ github.event.inputs.base_url || vars.BASE_URL_STAGING || 'https://staging.example.com' }}\`"
+            echo "- Peak Users: ${{ github.event.inputs.threads || '200' }}"
+            echo "- Duration: ${{ github.event.inputs.duration || '600' }}s"
+            echo "- Ramp-Up: ${{ github.event.inputs.ramp_up || '120' }}s"
+            echo ""
+            echo "**Results:**"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| Gate Status | ${{ steps.perf-test.outputs.gate-status }} |"
+            echo "| Error Rate | ${{ steps.perf-test.outputs.error-rate }}% |"
+            echo "| Avg Response Time | ${{ steps.perf-test.outputs.avg-response-time }} ms |"
+            echo "| P95 Response Time | ${{ steps.perf-test.outputs.p95 }} ms |"
+            echo "| Throughput | ${{ steps.perf-test.outputs.throughput }} req/s |"
+            echo ""
+            echo "> Download the HTML report artifact for full analysis including"
+            echo "> response time distribution, throughput over time, and error breakdown."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # ---------------------------------------------------------------
+      # Notify Slack on failure
+      # ---------------------------------------------------------------
+      - name: Notify Slack on failure
+        if: failure() && vars.SLACK_WEBHOOK_URL != ''
+        shell: bash
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\": \":boom: *Stress Test Failed* — peak ${{ github.event.inputs.threads || '200' }} users\",
+              \"blocks\": [
+                {
+                  \"type\": \"section\",
+                  \"text\": {
+                    \"type\": \"mrkdwn\",
+                    \"text\": \":boom: *Stress Test Failed*\n*Peak Users:* ${{ github.event.inputs.threads || '200' }}\n*Duration:* ${{ github.event.inputs.duration || '600' }}s\n*Error Rate:* ${{ steps.perf-test.outputs.error-rate }}%\n*Avg RT:* ${{ steps.perf-test.outputs.avg-response-time }}ms\n*P95:* ${{ steps.perf-test.outputs.p95 }}ms\n*Throughput:* ${{ steps.perf-test.outputs.throughput }} req/s\"
+                  }
+                },
+                {
+                  \"type\": \"actions\",
+                  \"elements\": [
+                    {
+                      \"type\": \"button\",
+                      \"text\": {\"type\": \"plain_text\", \"text\": \"View Run\"},
+                      \"url\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+                    }
+                  ]
+                }
+              ]
+            }" || echo "::warning::Slack notification failed"

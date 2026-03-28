@@ -1,0 +1,21 @@
+# Results — generated at runtime, not committed
+results/*.jtl
+results/*.log
+results/html-report/
+
+# Docker build cache
+/tmp/.docker-cache/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment files (may contain secrets)
+.env
+.env.*

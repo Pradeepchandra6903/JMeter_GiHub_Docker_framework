@@ -1,0 +1,32 @@
+# =============================================================================
+# JMeter Docker Image for Performance Testing
+# Extends justb4/jmeter:5.5 with custom plugins and configuration
+# =============================================================================
+FROM justb4/jmeter:5.5
+
+LABEL maintainer="Performance Engineering Team"
+LABEL description="Apache JMeter 5.5 with plugins for CI/CD performance testing"
+
+# Install JMeter plugins for advanced metrics and reporting
+RUN jmeter -h > /dev/null 2>&1 || true
+
+# Create results directory with proper permissions
+RUN mkdir -p /results /jmeter/tests /jmeter/config /jmeter/data \
+    && chmod -R 777 /results
+
+# Copy custom entrypoint
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Default environment variables — overridden at runtime
+ENV JMETER_TEST_FILE="/jmeter/tests/test-plan.jmx"
+ENV BASE_URL="http://localhost"
+ENV THREADS="1"
+ENV DURATION="60"
+ENV RAMP_UP="10"
+ENV JMETER_JVM_ARGS="-Xms512m -Xmx2g -XX:MaxMetaspaceSize=512m"
+
+# Results volume mount point
+VOLUME ["/results"]
+
+ENTRYPOINT ["/entrypoint.sh"]

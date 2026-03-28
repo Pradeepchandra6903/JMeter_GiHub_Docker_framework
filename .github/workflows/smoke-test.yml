@@ -1,0 +1,115 @@
+# =============================================================================
+# Smoke Test Workflow
+# Triggered on every PR and push to main.
+# Quick validation that all critical endpoints respond correctly.
+# Fails the PR check if quality gate thresholds are not met.
+# =============================================================================
+name: Smoke Test
+
+on:
+  # Run on every pull request targeting main
+  pull_request:
+    branches: [main]
+  # Run on every push to main
+  push:
+    branches: [main]
+
+# Cancel in-progress runs for the same PR/branch
+concurrency:
+  group: smoke-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Smoke test defaults — low threads, short duration
+  TEST_FILE: smoke/smoke-test.jmx
+  THREADS: '5'
+  DURATION: '60'
+  RAMP_UP: '5'
+
+jobs:
+  smoke-test:
+    name: Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ---------------------------------------------------------------
+      # Checkout repository
+      # ---------------------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # Run the composite action
+      # ---------------------------------------------------------------
+      - name: Run smoke test
+        id: perf-test
+        uses: ./
+        with:
+          test-file: ${{ env.TEST_FILE }}
+          base-url: ${{ vars.BASE_URL_STAGING || 'https://staging.example.com' }}
+          threads: ${{ env.THREADS }}
+          duration: ${{ env.DURATION }}
+          ramp-up: ${{ env.RAMP_UP }}
+          results-dir: results
+          # Strict thresholds for smoke tests
+          max-error-rate: '1.0'
+          max-avg-response-time: '1000'
+          max-p95-response-time: '2000'
+          min-throughput: '50'
+
+      # ---------------------------------------------------------------
+      # Post failure summary on quality gate breach
+      # ---------------------------------------------------------------
+      - name: Post failure summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## :x: Smoke Test Failed"
+            echo ""
+            echo "Quality gates were not met. The PR check has been marked as failed."
+            echo ""
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| Error Rate | ${{ steps.perf-test.outputs.error-rate }}% |"
+            echo "| Avg Response Time | ${{ steps.perf-test.outputs.avg-response-time }} ms |"
+            echo "| P95 Response Time | ${{ steps.perf-test.outputs.p95 }} ms |"
+            echo "| Throughput | ${{ steps.perf-test.outputs.throughput }} req/s |"
+            echo ""
+            echo "Review the [HTML report artifact](../actions/runs/${{ github.run_id }}) for details."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # ---------------------------------------------------------------
+      # Notify Slack on failure
+      # ---------------------------------------------------------------
+      - name: Notify Slack on failure
+        if: failure() && vars.SLACK_WEBHOOK_URL != ''
+        shell: bash
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\": \":rotating_light: *Smoke Test Failed* on \`${{ github.ref_name }}\`\",
+              \"blocks\": [
+                {
+                  \"type\": \"section\",
+                  \"text\": {
+                    \"type\": \"mrkdwn\",
+                    \"text\": \":rotating_light: *Smoke Test Failed*\n*Branch:* \`${{ github.ref_name }}\`\n*Commit:* \`${{ github.sha }}\`\n*Error Rate:* ${{ steps.perf-test.outputs.error-rate }}%\n*Avg RT:* ${{ steps.perf-test.outputs.avg-response-time }}ms\n*P95:* ${{ steps.perf-test.outputs.p95 }}ms\n*Throughput:* ${{ steps.perf-test.outputs.throughput }} req/s\"
+                  }
+                },
+                {
+                  \"type\": \"actions\",
+                  \"elements\": [
+                    {
+                      \"type\": \"button\",
+                      \"text\": {\"type\": \"plain_text\", \"text\": \"View Run\"},
+                      \"url\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+                    }
+                  ]
+                }
+              ]
+            }" || echo "::warning::Slack notification failed"

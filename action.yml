@@ -1,0 +1,212 @@
+# =============================================================================
+# Custom Composite Action: JMeter Performance Test Runner
+# Encapsulates the full pipeline: build image → run test → parse → upload → summary
+# All four workflows call this action for consistent, DRY execution.
+# =============================================================================
+name: 'JMeter Performance Test'
+description: 'Run JMeter performance tests in Docker, parse results, enforce quality gates, and upload artifacts'
+
+# ---------------------------------------------------------------------------
+# Inputs — configurable per-workflow
+# ---------------------------------------------------------------------------
+inputs:
+  test-file:
+    description: 'Path to JMeter test plan relative to jmeter/tests/ (e.g. smoke/smoke-test.jmx)'
+    required: true
+  base-url:
+    description: 'Target base URL for the test'
+    required: true
+  threads:
+    description: 'Number of concurrent threads (virtual users)'
+    required: false
+    default: '10'
+  duration:
+    description: 'Test duration in seconds'
+    required: false
+    default: '60'
+  ramp-up:
+    description: 'Ramp-up period in seconds'
+    required: false
+    default: '10'
+  results-dir:
+    description: 'Directory to store test results'
+    required: false
+    default: 'results'
+  # Quality gate thresholds
+  max-error-rate:
+    description: 'Maximum allowed error rate in percent'
+    required: false
+    default: '1.0'
+  max-avg-response-time:
+    description: 'Maximum allowed average response time in ms'
+    required: false
+    default: '1000'
+  max-p95-response-time:
+    description: 'Maximum allowed P95 response time in ms'
+    required: false
+    default: '2000'
+  min-throughput:
+    description: 'Minimum required throughput in req/s'
+    required: false
+    default: '50'
+
+# ---------------------------------------------------------------------------
+# Outputs — consumed by downstream steps/jobs
+# ---------------------------------------------------------------------------
+outputs:
+  error-rate:
+    description: 'Measured error rate (%)'
+    value: ${{ steps.parse.outputs.error-rate }}
+  avg-response-time:
+    description: 'Average response time (ms)'
+    value: ${{ steps.parse.outputs.avg-response-time }}
+  p95:
+    description: 'P95 response time (ms)'
+    value: ${{ steps.parse.outputs.p95-response-time }}
+  throughput:
+    description: 'Throughput (req/s)'
+    value: ${{ steps.parse.outputs.throughput }}
+  report-path:
+    description: 'Path to the HTML report directory'
+    value: ${{ steps.run-test.outputs.report-dir }}
+  gate-status:
+    description: 'Quality gate result: PASSED or FAILED'
+    value: ${{ steps.parse.outputs.gate-status }}
+
+runs:
+  using: 'composite'
+  steps:
+    # -------------------------------------------------------------------
+    # Step 1: Restore Docker image cache
+    # -------------------------------------------------------------------
+    - name: Cache Docker image layers
+      uses: actions/cache@v4
+      with:
+        path: /tmp/.docker-cache
+        key: jmeter-docker-${{ runner.os }}-${{ hashFiles('docker/Dockerfile.jmeter') }}
+        restore-keys: |
+          jmeter-docker-${{ runner.os }}-
+
+    # -------------------------------------------------------------------
+    # Step 2: Build the JMeter Docker image
+    # -------------------------------------------------------------------
+    - name: Build JMeter Docker image
+      shell: bash
+      run: |
+        echo "::group::Building JMeter Docker image"
+        # Load cached layers if available
+        if [ -f /tmp/.docker-cache/jmeter-image.tar ]; then
+          echo "Loading cached Docker image..."
+          docker load -i /tmp/.docker-cache/jmeter-image.tar || true
+        fi
+
+        docker build \
+          -t jmeter-framework:latest \
+          -f docker/Dockerfile.jmeter \
+          docker/
+
+        # Save image for cache
+        mkdir -p /tmp/.docker-cache
+        docker save jmeter-framework:latest -o /tmp/.docker-cache/jmeter-image.tar
+        echo "::endgroup::"
+
+    # -------------------------------------------------------------------
+    # Step 3: Prepare results directory
+    # -------------------------------------------------------------------
+    - name: Prepare results directory
+      shell: bash
+      run: |
+        mkdir -p "${{ inputs.results-dir }}"
+        chmod +x scripts/*.sh
+
+    # -------------------------------------------------------------------
+    # Step 4: Run JMeter test via Docker
+    # -------------------------------------------------------------------
+    - name: Run JMeter test
+      id: run-test
+      shell: bash
+      env:
+        JMETER_TEST_FILE: ${{ inputs.test-file }}
+        BASE_URL: ${{ inputs.base-url }}
+        THREADS: ${{ inputs.threads }}
+        DURATION: ${{ inputs.duration }}
+        RAMP_UP: ${{ inputs.ramp-up }}
+        RESULTS_DIR: ${{ inputs.results-dir }}
+        DOCKER_IMAGE: jmeter-framework:latest
+      run: |
+        echo "::group::Running JMeter test: ${{ inputs.test-file }}"
+        bash scripts/run-tests.sh
+        echo "::endgroup::"
+
+    # -------------------------------------------------------------------
+    # Step 5: Parse results and enforce quality gates
+    # -------------------------------------------------------------------
+    - name: Parse results and check quality gates
+      id: parse
+      shell: bash
+      env:
+        MAX_ERROR_RATE: ${{ inputs.max-error-rate }}
+        MAX_AVG_RESPONSE_TIME: ${{ inputs.max-avg-response-time }}
+        MAX_P95_RESPONSE_TIME: ${{ inputs.max-p95-response-time }}
+        MIN_THROUGHPUT: ${{ inputs.min-throughput }}
+      run: |
+        echo "::group::Parsing results"
+        # Find the latest JTL file
+        JTL_FILE=$(find "${{ inputs.results-dir }}" -name "*.jtl" -type f -printf '%T@ %p\n' | sort -n | tail -1 | awk '{print $2}')
+
+        if [ -z "${JTL_FILE}" ]; then
+          echo "::error::No JTL results file found"
+          exit 1
+        fi
+
+        echo "Parsing: ${JTL_FILE}"
+        bash scripts/parse-results.sh "${JTL_FILE}" || PARSE_EXIT=$?
+        echo "::endgroup::"
+
+        # Let the parse exit code propagate (quality gate failure = non-zero)
+        exit ${PARSE_EXIT:-0}
+
+    # -------------------------------------------------------------------
+    # Step 6: Generate HTML report (if not already generated by entrypoint)
+    # -------------------------------------------------------------------
+    - name: Generate HTML report
+      if: always()
+      shell: bash
+      run: |
+        echo "::group::Generating HTML report"
+        REPORT_DIR="${{ inputs.results-dir }}/html-report"
+
+        # Only regenerate if the report doesn't already exist
+        if [ ! -f "${REPORT_DIR}/index.html" ]; then
+          JTL_FILE=$(find "${{ inputs.results-dir }}" -name "*.jtl" -type f -printf '%T@ %p\n' | sort -n | tail -1 | awk '{print $2}')
+          if [ -n "${JTL_FILE}" ]; then
+            bash scripts/generate-report.sh "${JTL_FILE}" "${REPORT_DIR}" || true
+          fi
+        else
+          echo "HTML report already exists at ${REPORT_DIR}"
+        fi
+        echo "::endgroup::"
+
+    # -------------------------------------------------------------------
+    # Step 7: Upload JTL results as artifact
+    # -------------------------------------------------------------------
+    - name: Upload JTL results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jmeter-jtl-results
+        path: |
+          ${{ inputs.results-dir }}/*.jtl
+          ${{ inputs.results-dir }}/*.log
+        retention-days: 30
+
+    # -------------------------------------------------------------------
+    # Step 8: Upload HTML report as artifact
+    # -------------------------------------------------------------------
+    - name: Upload HTML report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: jmeter-html-report
+        path: ${{ inputs.results-dir }}/html-report/
+        retention-days: 30

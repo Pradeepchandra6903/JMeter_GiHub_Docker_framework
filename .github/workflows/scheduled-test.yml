@@ -1,0 +1,171 @@
+# =============================================================================
+# Scheduled Test Workflow
+# Runs nightly at 2:00 AM UTC via cron schedule.
+# Executes load test against staging and sends alerts on failure.
+# =============================================================================
+name: Scheduled Nightly Test
+
+on:
+  schedule:
+    # Run every day at 2:00 AM UTC
+    - cron: '0 2 * * *'
+  # Allow manual trigger for testing the scheduled workflow
+  workflow_dispatch:
+
+# Only one scheduled run at a time
+concurrency:
+  group: scheduled-test
+  cancel-in-progress: false
+
+jobs:
+  nightly-load-test:
+    name: Nightly Load Test (Staging)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # ---------------------------------------------------------------
+      # Checkout
+      # ---------------------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # Log scheduled run metadata
+      # ---------------------------------------------------------------
+      - name: Log run metadata
+        shell: bash
+        run: |
+          echo "## Nightly Scheduled Test" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- **Triggered at:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- **Trigger:** ${{ github.event_name }}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- **Branch:** ${{ github.ref_name }}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+
+      # ---------------------------------------------------------------
+      # Run the composite action against staging
+      # ---------------------------------------------------------------
+      - name: Run nightly load test
+        id: perf-test
+        uses: ./
+        with:
+          test-file: load/load-test.jmx
+          base-url: ${{ vars.BASE_URL_STAGING || 'https://staging.example.com' }}
+          threads: '50'
+          duration: '300'
+          ramp-up: '60'
+          results-dir: results
+          max-error-rate: '1.0'
+          max-avg-response-time: '1000'
+          max-p95-response-time: '2000'
+          min-throughput: '50'
+
+      # ---------------------------------------------------------------
+      # Post nightly results summary
+      # ---------------------------------------------------------------
+      - name: Post nightly summary
+        if: always()
+        shell: bash
+        run: |
+          STATUS="${{ steps.perf-test.outputs.gate-status }}"
+          if [ "${STATUS}" = "PASSED" ]; then
+            ICON=":white_check_mark:"
+          else
+            ICON=":x:"
+          fi
+
+          {
+            echo "### ${ICON} Nightly Results: ${STATUS}"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| Error Rate | ${{ steps.perf-test.outputs.error-rate }}% |"
+            echo "| Avg Response Time | ${{ steps.perf-test.outputs.avg-response-time }} ms |"
+            echo "| P95 Response Time | ${{ steps.perf-test.outputs.p95 }} ms |"
+            echo "| Throughput | ${{ steps.perf-test.outputs.throughput }} req/s |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # ---------------------------------------------------------------
+      # Send email notification on failure
+      # ---------------------------------------------------------------
+      - name: Send failure email
+        if: failure() && vars.NOTIFICATION_EMAIL != ''
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 587
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[ALERT] Nightly Performance Test Failed — ${{ github.repository }}"
+          to: ${{ vars.NOTIFICATION_EMAIL }}
+          from: "Performance Bot <${{ secrets.SMTP_USERNAME }}>"
+          body: |
+            Nightly performance test failed for ${{ github.repository }}.
+
+            Results:
+            - Error Rate: ${{ steps.perf-test.outputs.error-rate }}%
+            - Avg Response Time: ${{ steps.perf-test.outputs.avg-response-time }} ms
+            - P95 Response Time: ${{ steps.perf-test.outputs.p95 }} ms
+            - Throughput: ${{ steps.perf-test.outputs.throughput }} req/s
+
+            View the full report:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      # ---------------------------------------------------------------
+      # Notify Slack on failure
+      # ---------------------------------------------------------------
+      - name: Notify Slack on failure
+        if: failure() && vars.SLACK_WEBHOOK_URL != ''
+        shell: bash
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\": \":moon: *Nightly Test Failed* — staging health degraded\",
+              \"blocks\": [
+                {
+                  \"type\": \"section\",
+                  \"text\": {
+                    \"type\": \"mrkdwn\",
+                    \"text\": \":moon: *Nightly Scheduled Test Failed*\n*Environment:* Staging\n*Time:* $(date -u '+%Y-%m-%d %H:%M UTC')\n*Error Rate:* ${{ steps.perf-test.outputs.error-rate }}%\n*Avg RT:* ${{ steps.perf-test.outputs.avg-response-time }}ms\n*P95:* ${{ steps.perf-test.outputs.p95 }}ms\n*Throughput:* ${{ steps.perf-test.outputs.throughput }} req/s\"
+                  }
+                },
+                {
+                  \"type\": \"actions\",
+                  \"elements\": [
+                    {
+                      \"type\": \"button\",
+                      \"text\": {\"type\": \"plain_text\", \"text\": \"View Run\"},
+                      \"url\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+                    }
+                  ]
+                }
+              ]
+            }" || echo "::warning::Slack notification failed"
+
+      # ---------------------------------------------------------------
+      # Notify Slack on success (optional — daily health signal)
+      # ---------------------------------------------------------------
+      - name: Notify Slack on success
+        if: success() && vars.SLACK_WEBHOOK_URL != ''
+        shell: bash
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\": \":white_check_mark: Nightly test passed — staging healthy\",
+              \"blocks\": [
+                {
+                  \"type\": \"section\",
+                  \"text\": {
+                    \"type\": \"mrkdwn\",
+                    \"text\": \":white_check_mark: *Nightly Test Passed*\n*Avg RT:* ${{ steps.perf-test.outputs.avg-response-time }}ms | *P95:* ${{ steps.perf-test.outputs.p95 }}ms | *Throughput:* ${{ steps.perf-test.outputs.throughput }} req/s\"
+                  }
+                }
+              ]
+            }" || true
